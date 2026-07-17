@@ -15,6 +15,7 @@ BOTLIST = [
     'BerryBot',
     'BloodlessBot',
     'CairnBot',
+    'CataklysmBot',
     'CobbleBot',
     'CrumBot',
     'cutak_bot',

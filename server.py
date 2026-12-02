@@ -315,6 +315,27 @@ def ensure_openings_db_exists(config: OpeningsDbConfig):
     finally:
         lock.release()
 
+def require_openings_db(config: OpeningsDbConfig):
+    """Make sure the openings database can be queried, or raise ServiceUnavailable.
+    Connecting to a database that is not there would create an empty file in its place.
+    """
+    if not ensure_openings_db_exists(config):
+        blob_name = os.path.basename(config.db_file_name)
+        raise ServiceUnavailable(description=f"Database {blob_name} is not available yet.")
+
+def fetch_openings_db_for_update(config: OpeningsDbConfig):
+    """Before an update: get the openings database from Cloud Storage if this
+    instance does not have it yet. Without it the update would start from an
+    empty database and import every game again. Waits for a download in progress.
+    """
+    if os.path.exists(config.db_file_name) or not (IS_CLOUD and DB_BUCKET_NAME):
+        return
+    blob_name = os.path.basename(config.db_file_name)
+    with _get_download_lock(blob_name):
+        if not os.path.exists(config.db_file_name):
+            # A database that is not in the bucket either is new and gets built from scratch
+            download_from_cloud_storage(DB_BUCKET_NAME, blob_name, config.db_file_name)
+
 def ensure_playtak_db_exists():
     """Lazily download the playtak games database if it doesn't exist locally.
     If a download is already in progress, raises ServiceUnavailable so the client retries.
@@ -378,6 +399,7 @@ def update_openings_db(playtak_db: str, config: OpeningsDbConfig):
     # After the build completes, atomically swap the temp file over the live one.
     tmp_path = config.db_file_name + '.building'
     try:
+        fetch_openings_db_for_update(config)
         if os.path.exists(config.db_file_name):
             shutil.copy2(config.db_file_name, tmp_path)
 
@@ -594,8 +616,8 @@ def get_position_analysis(
     tps: TpsString,
 ) -> PositionAnalysis:
     # Lazy load the openings database on first access
-    ensure_openings_db_exists(config)
-    
+    require_openings_db(config)
+
     print(f'requested position with white: {settings.white}, black: {settings.black}, min rating: {settings.min_rating}, tps: {tps}')
 
     player_to_move = color_to_place_from_tps(tps)
@@ -881,8 +903,9 @@ def get_player_names():
     white_names = set()
     black_names = set()
     for config in openings_db_configs:
-        # Lazy load each openings database
-        ensure_openings_db_exists(config)
+        # Lazy load each openings database; one that has not been built yet has no names
+        if not ensure_openings_db_exists(config):
+            continue
         with closing(sqlite3.connect(config.db_file_name)) as db:
             db.row_factory = sqlite3.Row
             with closing(db.cursor()) as cur:

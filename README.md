@@ -17,7 +17,7 @@ Please check `./server.py` for details
 
 |endpoint|methods|description|
 |-|-|-|
-|`/api/v1/databases`|`GET`|Settings of queryable databases|
+|`/api/v1/databases`|`GET`|Settings of queryable databases, in the order of their `db_id`. Lists the databases of the standard opening; add `?openings=all` to also list those of other openings (`opening`: `swap` or `double black stack`)|
 |`/api/v1/game/<int:game_id>`|`GET`|Game by its `playtak_id` with `PTN`|
 |`/api/v1/players`|`GET`|Get all player names that appear in all opening databases|
 |`/api/v1/opening/<int:db_id>/<path:tps>`|`GET` `POST`|Query database `db_id` with a position in `TPS` format. Returns moves, used search settings and best games from that position.|

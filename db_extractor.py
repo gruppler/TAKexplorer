@@ -1,50 +1,11 @@
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Iterable, Optional
 
 from base_types import BoardSize
-
-BOTLIST = [
-    'AaaarghBot',
-    'alphabot',
-    'alphatak_bot',
-    'AlphaTakBot_5x5',
-    'antakonistbot',
-    'BeginnerBot',
-    'BerryBot',
-    'BloodlessBot',
-    'CairnBot',
-    'CataklysmBot',
-    'CobbleBot',
-    'CrumBot',
-    'cutak_bot',
-    'DoubleStackBot',
-    'FlashBot',
-    'FPABot',
-    'FriendlyBot',
-    'Geust93',
-    'IntuitionBot',
-    'kriTakBot',
-    'robot',
-    'ShlktBot',
-    'SlateBot',
-    'sTAKbot1',
-    'sTAKbot2',
-    'SyntaksBot',
-    'Taik',
-    'TakkenBot',
-    'TakkerBot',
-    'TakkerusBot',
-    'takkybot',
-    'TakticianBot',
-    'TakticianBotDev',
-    'Tiltak_Bot',
-    'TopazBot',
-    'VerekaiBot1',
-    'WilemBot',
-]
-BOTNAMES = '("' + '","'.join(BOTLIST) + '")'
+from bot_list import KNOWN_BOTS
+from tak import OPENING_SWAP
 
 def get_header(key: str, val: str):
     return f'[{key} "{val}"]\n'
@@ -126,6 +87,10 @@ def get_ptn(game) -> str:
     komi = int(game['komi'] or 0)/2
     ptn += get_header('Komi', f"{komi:.2g}")
 
+    opening = game.get('opening')
+    if opening and opening != OPENING_SWAP:
+        ptn += get_header('Opening', opening)
+
     ptn += get_moves(game['notation'])
     ptn += ' ' + game['result']  # result follows straight after the last move
     ptn += '\n\n\n'
@@ -143,9 +108,16 @@ def get_games_from_db(
     player_black: Optional[str] = None,
     start_id = 0,
     exclude_bots: bool = False,
+    opening: str = OPENING_SWAP,
+    bot_names: Iterable[str] = KNOWN_BOTS,
 ):
+    """`bot_names`: whose games to leave out when `exclude_bots` is set."""
     with closing(sqlite3.connect(db_file)) as db:
         db.row_factory = sqlite3.Row
+
+        bot_names = list(bot_names)
+        bot_placeholders = ','.join('?' * len(bot_names))
+        parameters: list[str] = []
 
         conditions = [
             f"numplies>{num_plies}",
@@ -154,15 +126,29 @@ def get_games_from_db(
             f"id > {start_id}",
             f"size = {board_size}",
         ]
+        # Playtak offers opening variants (e.g. "double black stack") whose games
+        # start differently, so each opening is extracted on its own. Games from
+        # before the variants existed have no opening and are standard games.
+        columns = {column['name'] for column in db.execute("PRAGMA table_info(games)")}
+        if 'opening' in columns:
+            if opening == OPENING_SWAP:
+                conditions.append(f"(opening IS NULL OR opening = '{OPENING_SWAP}')")
+            else:
+                conditions.append(f"opening = '{opening}'")
+        elif opening != OPENING_SWAP:
+            return []
+
         if player_white is not None:
             conditions.append(f"player_white = {player_white}")
         elif exclude_bots:
-            conditions.append(f"player_white NOT IN {BOTNAMES}")
+            conditions.append(f"player_white NOT IN ({bot_placeholders})")
+            parameters.extend(bot_names)
 
         if player_black is not None:
             conditions.append(f"player_black = {player_black}")
         elif exclude_bots:
-            conditions.append(f"player_black NOT IN {BOTNAMES}")
+            conditions.append(f"player_black NOT IN ({bot_placeholders})")
+            parameters.extend(bot_names)
 
         games_query = f"""
             SELECT *, LENGTH(notation) - LENGTH(REPLACE(notation,',','')) - 1 AS numplies
@@ -171,7 +157,7 @@ def get_games_from_db(
                 {' AND '.join(conditions)}
             LIMIT {num_games}
         ;"""
-        with closing(db.execute(games_query)) as cursor:
+        with closing(db.execute(games_query, parameters)) as cursor:
             games = cursor.fetchall()
             games = [dict(game) for game in games]
             return games

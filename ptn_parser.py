@@ -4,7 +4,7 @@ import typing
 from tqdm import tqdm
 
 from position_processor import PositionProcessor
-from tak import GameState
+from tak import GameState, OPENING_SWAP
 from db_extractor import get_moves_array
 
 
@@ -12,8 +12,20 @@ def add_game(game: dict, dp: PositionProcessor, max_plies=sys.maxsize):
     ptn_array = get_moves_array(game['notation'])
     all_moves = ptn_array[0:min(len(ptn_array), max_plies)]
 
+    opening = game.get('opening') or OPENING_SWAP
+
+    # Replay the moves before touching the database: a game that cannot be
+    # replayed must not abort the import of all the games after it.
+    try:
+        probe = GameState(game['size'], opening)
+        for move in all_moves:
+            probe.move(move)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        print(f"Skipping game {game['id']}: cannot replay its moves ({exc!r})")
+        return
+
     # create board
-    tak = GameState(game['size'])
+    tak = GameState(game['size'], opening)
 
     # add game to database
     result = game['result']

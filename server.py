@@ -20,8 +20,10 @@ from werkzeug.exceptions import HTTPException, InternalServerError, NotFound, Se
 
 import ptn_parser
 import symmetry_normalisator
-from db_extractor import BOTLIST, get_games_from_db, get_ptn
+import bot_list
+from db_extractor import get_games_from_db, get_ptn
 from position_db import PositionDataBase
+from tak import OPENING_SWAP, OPENING_DOUBLE_BLACK_STACK
 from base_types import BoardSize, NormalizedTpsString, TpsString, TpsSymmetry, color_to_place_from_tps
 
 # Tracks blobs currently being downloaded to avoid duplicate concurrent downloads
@@ -41,6 +43,8 @@ IS_CLOUD = IS_CLOUD_RUN or IS_APP_ENGINE
 DATA_DIR = os.path.join(tempfile.gettempdir(), 'takexplorer_data') if IS_CLOUD else 'data'
 PLAYTAK_GAMES_DB = os.path.join(DATA_DIR, 'games_anon.db')
 DB_BUCKET_NAME = os.environ.get('DB_BUCKET_NAME')
+BOTS_FILE = os.path.join(DATA_DIR, 'bots.json')
+BOTS_BLOB_NAME = 'bots.json'
 MAX_GAME_EXAMPLES = 10
 MAX_SUGGESTED_MOVES = 20
 MAX_PLIES = 10
@@ -53,11 +57,13 @@ class OpeningsDbConfig:
     min_rating: int
     include_bot_games: bool
     size: BoardSize = BoardSize(6)
+    opening: str = OPENING_SWAP
 
     @property
     def db_file_name(self):
         bots_text = "bots" if self.include_bot_games else "nobots"
-        file_name = f"openings_s{self.size}_{self.min_rating}_{bots_text}.db"
+        opening_text = "" if self.opening == OPENING_SWAP else "_" + self.opening.replace(" ", "-")
+        file_name = f"openings_s{self.size}_{self.min_rating}_{bots_text}{opening_text}.db"
         return os.path.join(DATA_DIR, file_name)
 
 @dataclass
@@ -107,6 +113,11 @@ openings_db_configs = [
     OpeningsDbConfig(min_rating=1700, include_bot_games=True, size=BoardSize(6)),
     OpeningsDbConfig(min_rating=1200, include_bot_games=True, size=BoardSize(7)),
     OpeningsDbConfig(min_rating=1500, include_bot_games=True, size=BoardSize(8)),
+    # Other openings go after the standard ones: clients that do not know about
+    # openings only get the standard databases listed (see `/api/v1/databases`),
+    # and a database is queried by its index in this list.
+    OpeningsDbConfig(min_rating=MIN_RATING, include_bot_games=True, size=BoardSize(5), opening=OPENING_DOUBLE_BLACK_STACK),
+    OpeningsDbConfig(min_rating=MIN_RATING, include_bot_games=True, size=BoardSize(6), opening=OPENING_DOUBLE_BLACK_STACK),
 ]
 
 app = Flask(__name__)
@@ -204,34 +215,55 @@ def download_from_cloud_storage(bucket_name: str, blob_name: str, destination: s
         traceback.print_exc()
         return False
 
-def download_playtak_db(url: str, destination: str):
+SQLITE_MAGIC = b'SQLite format 3\x00'
+
+def fetch_playtak_db(url: str, destination: str):
+    """Stream the playtak games database to `destination`, replacing it only once
+    the download is complete and looks like an SQLite file."""
+    # A name of its own: other code paths write `destination + '.downloading'`
+    tmp_path = destination + '.fetching'
+    try:
+        with requests.get(url, stream=True, timeout=(30, 300)) as response:
+            response.raise_for_status()
+            with open(tmp_path, 'wb') as output_file:
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    output_file.write(chunk)
+        with open(tmp_path, 'rb') as downloaded:
+            if downloaded.read(len(SQLITE_MAGIC)) != SQLITE_MAGIC:
+                raise ValueError(f"{url} did not return an SQLite database")
+        os.replace(tmp_path, destination)
+    except:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+def download_playtak_db(url: str, destination: str, force: bool = False):
     playtak_db_min_age = timedelta(hours=10)
     if (
-        os.path.exists(destination)
-        and (time.time() - os.stat(destination).st_mtime) <= playtak_db_min_age.seconds
+        not force
+        and os.path.exists(destination)
+        and (time.time() - os.stat(destination).st_mtime) <= playtak_db_min_age.total_seconds()
     ):
         print(f"Playtak database already exists and is less than {playtak_db_min_age} old")
         return
 
-    # On Cloud Run/App Engine, try Cloud Storage first (much faster)
-    if IS_CLOUD and DB_BUCKET_NAME:
-        if download_from_cloud_storage(DB_BUCKET_NAME, 'games_anon.db', destination):
-            return
-
+    # Playtak is the only source of new games. The copy in Cloud Storage is what
+    # the last successful update saw: it speeds up cold starts and is the fallback.
     print("Fetching latest playtak games DB...")
-    tmp_path = destination + '.downloading'
     try:
-        with requests.get(url, timeout=None) as requ, open(tmp_path, 'wb') as output_file:
-            output_file.write(requ.content)
-        os.rename(tmp_path, destination)
+        fetch_playtak_db(url, destination)
     except Exception as exc:  # pylint: disable=broad-exception-caught
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        print("Cannot reach playtak server")
+        print(f"Cannot fetch playtak games database: {exc!r}")
+        if IS_CLOUD and DB_BUCKET_NAME and not os.path.exists(destination):
+            download_from_cloud_storage(DB_BUCKET_NAME, 'games_anon.db', destination)
         if not os.path.exists(destination):
             print("No saved games database. exiting.")
             raise Exception("Failed to download playtak games database") from exc # pylint: disable=broad-exception-raised
         print("Using potentially outdated save of games database.")
+        return
+
+    if IS_CLOUD and DB_BUCKET_NAME:
+        upload_to_cloud_storage(DB_BUCKET_NAME, destination, 'games_anon.db')
 
 def upload_to_cloud_storage(bucket_name: str, source_path: str, blob_name: str):
     """Upload a file to Cloud Storage"""
@@ -303,6 +335,42 @@ def ensure_playtak_db_exists():
     finally:
         lock.release()
 
+# The bot list in memory, and when it was read from BOTS_FILE
+_bot_names: list[str] = []
+_bot_names_loaded_at = 0.0
+BOT_NAMES_MAX_AGE = timedelta(hours=6).total_seconds()
+
+def get_bot_names() -> list[str]:
+    """The accounts whose games count as bot games.
+    The daily update saves the list; in the cloud another instance may have run
+    that update, so the list is read again from Cloud Storage every few hours.
+    """
+    global _bot_names, _bot_names_loaded_at  # pylint: disable=global-statement
+    if _bot_names and time.time() - _bot_names_loaded_at <= BOT_NAMES_MAX_AGE:
+        return _bot_names
+    if IS_CLOUD and DB_BUCKET_NAME:
+        download_from_cloud_storage(DB_BUCKET_NAME, BOTS_BLOB_NAME, BOTS_FILE)
+    _bot_names = bot_list.load_bots(BOTS_FILE)
+    _bot_names_loaded_at = time.time()
+    return _bot_names
+
+def update_bot_list():
+    """Fetch the accounts playtak flags as bots and add them to the saved list.
+    Names are only ever added: an account that stops being listed keeps its bot games.
+    """
+    global _bot_names_loaded_at  # pylint: disable=global-statement
+    try:
+        playtak_bots = bot_list.fetch_playtak_bots()
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        print(f"Cannot fetch playtak's bot list, keeping the saved one: {exc!r}")
+        return
+    bots = bot_list.merge_bots(get_bot_names(), playtak_bots)
+    bot_list.save_bots(BOTS_FILE, bots)
+    _bot_names_loaded_at = 0.0  # read the new list on next use
+    print(f"Bot list updated: {len(bots)} bots, {len(playtak_bots)} of them listed by playtak")
+    if IS_CLOUD and DB_BUCKET_NAME:
+        upload_to_cloud_storage(DB_BUCKET_NAME, BOTS_FILE, BOTS_BLOB_NAME)
+
 def update_openings_db(playtak_db: str, config: OpeningsDbConfig):
     print(f"extracting games from {playtak_db} to {config.db_file_name}")
 
@@ -324,6 +392,8 @@ def update_openings_db(playtak_db: str, config: OpeningsDbConfig):
                 player_black=None,
                 start_id=pos_db.max_id,
                 exclude_bots=not config.include_bot_games,
+                opening=config.opening,
+                bot_names=get_bot_names(),
             )
 
             print("building opening table...")
@@ -344,39 +414,58 @@ def update_openings_db(playtak_db: str, config: OpeningsDbConfig):
         blob_name = os.path.basename(config.db_file_name)
         upload_to_cloud_storage(DB_BUCKET_NAME, config.db_file_name, blob_name)
 
-# import daily update of playtak database
-@scheduler.task('cron', id='import_playtak_games', hour='9', minute="10", misfire_grace_time=900)
-def import_playtak_games():
-    download_playtak_db('https://www.playtak.com/games_anon.db', PLAYTAK_GAMES_DB)
+# Only one update may run at a time: updates share their temporary files
+_update_lock = threading.Lock()
 
-    failed_configs = []
-    for config in openings_db_configs:
-        try:
-            update_openings_db(PLAYTAK_GAMES_DB, config)
-        except Exception as e:
-            print(f"ERROR: Failed to update {config.db_file_name}: {e}")
-            traceback.print_exc()
-            failed_configs.append(config)
-    
-    # Retry failed configs once
-    if failed_configs:
-        print(f"Retrying {len(failed_configs)} failed database(s)...")
-        still_failed = []
-        for config in failed_configs:
-            try:
-                update_openings_db(PLAYTAK_GAMES_DB, config)
-                print(f"Retry succeeded for {config.db_file_name}")
-            except Exception as e:
-                print(f"ERROR: Retry failed for {config.db_file_name}: {e}")
-                traceback.print_exc()
-                still_failed.append(config)
-        
-        if still_failed:
-            print(f"WARNING: {len(still_failed)} database(s) failed after retry: {[c.db_file_name for c in still_failed]}")
-    
-    final_failed = still_failed if failed_configs else []
-    successful = len(openings_db_configs) - len(final_failed)
-    print(f"updated {successful}/{len(openings_db_configs)} opening dbs")
+class UpdateInProgress(Exception):
+    pass
+
+def update_databases() -> dict[str, str]:
+    """Fetch the playtak games and bring every openings database up to date.
+    Returns the outcome per database: "success" or "failed: <reason>".
+    """
+    if not _update_lock.acquire(blocking=False):
+        raise UpdateInProgress()
+    try:
+        # In the cloud the age of the local file says nothing: it may be a copy
+        # from Cloud Storage that a cold start downloaded a moment ago.
+        download_playtak_db('https://www.playtak.com/games_anon.db', PLAYTAK_GAMES_DB, force=IS_CLOUD)
+        update_bot_list()
+
+        results = {}
+        for config in openings_db_configs:
+            db_name = os.path.basename(config.db_file_name)
+            # A failed build is retried once
+            for attempt in (1, 2):
+                try:
+                    update_openings_db(PLAYTAK_GAMES_DB, config)
+                    results[db_name] = "success"
+                    break
+                except Exception as e:  # pylint: disable=broad-exception-caught
+                    print(f"ERROR: Failed to update {db_name} (attempt {attempt}): {e}")
+                    traceback.print_exc()
+                    results[db_name] = f"failed: {str(e)}"
+
+        successful = sum(1 for outcome in results.values() if outcome == "success")
+        print(f"updated {successful}/{len(results)} opening dbs")
+        return results
+    finally:
+        _update_lock.release()
+
+def import_playtak_games():
+    try:
+        update_databases()
+    except UpdateInProgress:
+        print("Database update already in progress, skipping")
+
+# Daily import of the playtak database. On Cloud Run an instance only has CPU
+# while it serves a request, so Cloud Scheduler calls /api/v1/update-databases
+# instead (see setup_scheduler.sh); running both would mean two updates at once.
+if not IS_CLOUD:
+    scheduler.add_job(
+        'import_playtak_games', import_playtak_games,
+        trigger='cron', hour='9', minute='10', misfire_grace_time=900,
+    )
 
 
 @app.errorhandler(HTTPException)  # type: ignore
@@ -453,26 +542,16 @@ def trigger_database_update():
             return jsonify({"error": "Unauthorized"}), 403
     
     try:
-        download_playtak_db('https://www.playtak.com/games_anon.db', PLAYTAK_GAMES_DB)
-        
-        results = {}
-        for config in openings_db_configs:
-            db_name = os.path.basename(config.db_file_name)
-            try:
-                update_openings_db(PLAYTAK_GAMES_DB, config)
-                results[db_name] = "success"
-            except Exception as e:
-                print(f"ERROR: Failed to update {db_name}: {e}")
-                traceback.print_exc()
-                results[db_name] = f"failed: {str(e)}"
-        
+        results = update_databases()
         failed_count = sum(1 for v in results.values() if v != "success")
         return jsonify({
             "status": "success" if failed_count == 0 else "partial",
             "updated": len(results) - failed_count,
             "failed": failed_count,
             "details": results
-        })
+        }), (200 if failed_count == 0 else 500)
+    except UpdateInProgress:
+        return jsonify({"status": "busy", "error": "A database update is already in progress"}), 409
     except Exception as e:
         print(f"Database update failed: {e}")
         traceback.print_exc()
@@ -483,7 +562,13 @@ def trigger_database_update():
 
 @app.route('/api/v1/databases', methods=['GET'])
 def options():
-    return jsonify(openings_db_configs)
+    """The queryable databases, in the order of their `db_id`.
+    Only those of the standard opening are listed unless `?openings=all` is given:
+    clients from before the `opening` field would mistake the others for standard ones.
+    """
+    if request.args.get('openings') == 'all':
+        return jsonify(openings_db_configs)
+    return jsonify([config for config in openings_db_configs if config.opening == OPENING_SWAP])
 
 @app.route('/api/v1/game/<game_id>', methods=['get'])
 def get_game(game_id):
@@ -607,7 +692,7 @@ def get_position_analysis(
 
             white_str, white_vals = build_condition("white", settings.white)
             black_str, black_vals = build_condition("black", settings.black)
-            bot_names = [] if settings.include_bot_games else BOTLIST
+            bot_names = [] if settings.include_bot_games else get_bot_names()
             exclude_bots_white_str, excl_bots_white_vals = build_condition("white", bot_names, True, "excl_white_names")
             exclude_bots_black_str, excl_bots_black_vals = build_condition("black", bot_names, True, "excl_black_names")
 

@@ -45,10 +45,15 @@ def get_adjacent(square_idx: str, direction: str):
     return res
 
 
+OPENING_SWAP = 'swap'
+OPENING_DOUBLE_BLACK_STACK = 'double black stack'
+
+
 class GameState:
-    def __init__(self, size):
+    def __init__(self, size, opening: str = OPENING_SWAP):
         self.board = []
         self.size = size
+        self.opening = opening
         for i in range(0, size):
             self.board.append([])
             for j in range(0, size):
@@ -78,7 +83,7 @@ class GameState:
         return GameState.get_player(self.ply_counter)
 
     def clone(self):
-        c = GameState(self.size)
+        c = GameState(self.size, self.opening)
         c.ply_counter = self.ply_counter
         for y in range(0, self.size):
             for x in range(0, self.size):
@@ -144,6 +149,9 @@ class GameState:
             # get target square
             square = self.get_square(ptn)
             square.stones.append(Stone(colour_to_place, stone_type))
+            # Double black stack: white's first move places two black flats
+            if self.opening == OPENING_DOUBLE_BLACK_STACK and self.ply_counter == 0:
+                square.stones.append(Stone(colour_to_place, stone_type))
 
         self.ply_counter += 1
 
